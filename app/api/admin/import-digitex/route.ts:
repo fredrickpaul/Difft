@@ -15,8 +15,16 @@ export async function GET(req: Request) {
     return NextResponse.json({ error: "Not allowed" }, { status: 401 });
   }
 
-  const apiUrl = process.env.FKM_API_URL!;
-  const apiKey = process.env.FKM_API_KEY!;
+  const apiUrl =
+    process.env.DIGITEX_API_URL ||
+    "https://digitexsmartsolutions.com/api/v2";
+  const apiKey = process.env.DIGITEX_API_KEY;
+  if (!apiKey) {
+    return NextResponse.json(
+      { error: "DIGITEX_API_KEY is not set in Vercel" },
+      { status: 500 }
+    );
+  }
 
   let { data: prov } = await admin
     .from("providers")
@@ -26,7 +34,7 @@ export async function GET(req: Request) {
   if (!prov) {
     const { data: created, error } = await admin
       .from("providers")
-      .insert({ name: "FKM Booste", api_url: apiUrl, enabled: true })
+      .insert({ name: "Digitex", api_url: apiUrl, enabled: true })
       .select("id")
       .single();
     if (error || !created) {
@@ -51,13 +59,18 @@ export async function GET(req: Request) {
     list = JSON.parse(text);
   } catch {
     return NextResponse.json(
-      { error: "FKM did not return JSON", status: res.status, sample: text.slice(0, 200) },
+      { error: "Digitex did not return JSON", status: res.status, sample: text.slice(0, 200) },
       { status: 502 }
     );
   }
   if (!Array.isArray(list)) {
-    return NextResponse.json({ error: "FKM error", detail: list }, { status: 502 });
+    return NextResponse.json({ error: "Digitex error", detail: list }, { status: 502 });
   }
+
+  // keep only plain link + quantity services
+  const plain = list.filter(
+    (s: any) => !s.type || String(s.type).toLowerCase() === "default"
+  );
 
   const idByExt = new Map<string, string>();
   for (let from = 0; ; from += 1000) {
@@ -71,7 +84,7 @@ export async function GET(req: Request) {
     if (data.length < 1000) break;
   }
 
-  const rows = list.map((s: any) => ({
+  const rows = plain.map((s: any) => ({
     id: idByExt.get(String(s.service)) ?? randomUUID(),
     provider_id: providerId,
     external_id: String(s.service),
@@ -95,6 +108,7 @@ export async function GET(req: Request) {
     ok: true,
     provider_id: providerId,
     imported: rows.length,
+    skipped_other_types: list.length - plain.length,
     new: rows.filter((r) => !idByExt.has(r.external_id)).length,
   });
 }
