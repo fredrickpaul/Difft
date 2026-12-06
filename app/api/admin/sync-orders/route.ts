@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
-import { smmStatus } from "@/lib/smmafrica";
 
 export const maxDuration = 60;
 
@@ -103,10 +102,21 @@ export async function GET(req: Request) {
     return NextResponse.json({ error: "Not allowed" }, { status: 401 });
   }
 
+  const apiKey = process.env.DIGITEX_API_KEY;
+  if (!apiKey) {
+    return NextResponse.json(
+      { error: "DIGITEX_API_KEY is not set in Vercel" },
+      { status: 500 }
+    );
+  }
+  const apiUrl =
+    process.env.DIGITEX_API_URL || "https://digitexsmartsolutions.com/api/v2";
+
   const { data: open } = await admin
     .from("orders")
     .select("id, user_id, quantity, charge, provider_order_id, status, provider")
     .in("status", OPEN)
+    .eq("provider", "digitex")
     .not("provider_order_id", "is", null)
     .order("created_at", { ascending: true })
     .limit(100);
@@ -115,79 +125,52 @@ export async function GET(req: Request) {
     return NextResponse.json({ ok: true, checked: 0, changed: 0 });
   }
 
-  const fkmOrders = (open as any[]).filter((o) => o.provider !== "smmafrica");
-  const smmOrders = (open as any[]).filter((o) => o.provider === "smmafrica");
-
+  const orders = open as any[];
   let changed = 0;
   let refunded = 0;
   const problems: string[] = [];
 
-  // ---------- FKM ----------
-  if (fkmOrders.length > 0) {
+  try {
+    const res = await fetch(apiUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        key: apiKey,
+        action: "status",
+        orders: orders.map((o) => o.provider_order_id).join(","),
+      }),
+      cache: "no-store",
+    });
+    const text = await res.text();
+    let data: any = null;
     try {
-      const res = await fetch(process.env.FKM_API_URL!, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams({
-          key: process.env.FKM_API_KEY!,
-          action: "status",
-          orders: fkmOrders.map((o) => o.provider_order_id).join(","),
-        }),
-        cache: "no-store",
-      });
-      const text = await res.text();
-      let data: any = null;
-      try {
-        data = JSON.parse(text);
-      } catch {
-        problems.push("FKM did not return JSON");
-      }
-      if (data) {
-        for (const o of fkmOrders) {
-          const s = data?.[String(o.provider_order_id)];
-          if (!s || s.error) continue;
-          const r = await applyStatus(o, s.status, s.start_count, s.remaining);
-          changed += r.changed;
-          refunded += r.refunded;
-        }
-      }
+      data = JSON.parse(text);
     } catch {
-      problems.push("FKM request failed");
+      problems.push("Digitex did not return JSON");
     }
-  }
-
-  // ---------- smm.africa ----------
-  for (let i = 0; i < smmOrders.length; i += 20) {
-    const chunk = smmOrders.slice(i, i + 20);
-    try {
-      const r = await smmStatus(chunk.map((o) => String(o.provider_order_id)));
-      const items: any[] = r.data?.orders;
-      if (!r.ok || !Array.isArray(items)) {
-        problems.push("smm.africa status error");
-        continue;
+    if (data) {
+      for (const o of orders) {
+        const s = data?.[String(o.provider_order_id)];
+        if (!s || s.error) continue;
+        const r = await applyStatus(
+          o,
+          s.status,
+          s.start_count,
+          s.remains ?? s.remaining
+        );
+        changed += r.changed;
+        refunded += r.refunded;
       }
-      const byId = new Map<string, any>();
-      for (const it of items) {
-        if (it?.order !== undefined) byId.set(String(it.order), it);
-        if (it?.order_reference) byId.set(String(it.order_reference), it);
-      }
-      for (const o of chunk) {
-        const s = byId.get(String(o.provider_order_id));
-        if (!s || s.error || (s.http_status && s.http_status !== 200)) continue;
-        const res2 = await applyStatus(o, s.status, s.start_count, s.remains);
-        changed += res2.changed;
-        refunded += res2.refunded;
-      }
-    } catch {
-      problems.push("smm.africa request failed");
     }
+  } catch {
+    problems.push("Digitex request failed");
   }
 
   return NextResponse.json({
     ok: true,
-    checked: open.length,
+    checked: orders.length,
     changed,
     refunded,
     ...(problems.length ? { problems } : {}),
   });
-      }
+}
