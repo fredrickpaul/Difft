@@ -1,5 +1,6 @@
+
 {
   "crons": [
-    { "path": "/api/admin/sync-orders", "schedule": "*/10 * * * *" }
+    { "path": "/api/admin/sync-orders", "schedule": "0 6 * * *" }
   ]
 }
