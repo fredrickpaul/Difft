@@ -98,7 +98,12 @@ async function applyStatus(
 
 export async function GET(req: Request) {
   const key = new URL(req.url).searchParams.get("key");
-  if (!process.env.ADMIN_IMPORT_KEY || key !== process.env.ADMIN_IMPORT_KEY) {
+  const bearer = req.headers.get("authorization");
+  const okKey =
+    !!process.env.ADMIN_IMPORT_KEY && key === process.env.ADMIN_IMPORT_KEY;
+  const okCron =
+    !!process.env.CRON_SECRET && bearer === `Bearer ${process.env.CRON_SECRET}`;
+  if (!okKey && !okCron) {
     return NextResponse.json({ error: "Not allowed" }, { status: 401 });
   }
 
