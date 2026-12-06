@@ -1,8 +1,10 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
-import { smmAdd } from "@/lib/smmafrica";
 
 export const maxDuration = 60;
+
+// Digitex is provider id 3 in the providers table.
+const DIGITEX_PROVIDER_ID = 3;
 
 const admin = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -42,61 +44,6 @@ async function refund(userId: string, orderId: string, charge: number) {
   await admin.from("orders").update({ status: "failed" }).eq("id", orderId);
 }
 
-async function sendToSmmAfrica(o: {
-  userId: string;
-  orderId: string;
-  charge: number;
-  externalId: string;
-  link: string;
-  qty: number;
-}) {
-  let last: { ok: boolean; status: number; data: any } | null = null;
-
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      last = await smmAdd({
-        service: o.externalId,
-        link: o.link,
-        quantity: o.qty,
-        idempotencyKey: `difft-${o.orderId}`,
-      });
-    } catch (e) {
-      console.error("smm.africa request problem", e);
-      last = null;
-      break; // unconfirmed: do not refund
-    }
-    if (last.ok || !last.data?.retryable) break;
-    await new Promise((r) => setTimeout(r, 2000));
-  }
-
-  if (last && last.ok && last.data?.order) {
-    await admin
-      .from("orders")
-      .update({ provider_order_id: String(last.data.order), status: "processing" })
-      .eq("id", o.orderId);
-    return NextResponse.json({ ok: true, orderId: o.orderId, charge: o.charge });
-  }
-
-  // No answer, or the outcome is unconfirmed: the order may exist, so do not refund.
-  if (!last || last.status === 409) {
-    console.error("smm.africa unconfirmed", last?.data);
-    return NextResponse.json({
-      ok: true,
-      orderId: o.orderId,
-      charge: o.charge,
-      note: "Order received and is being processed.",
-    });
-  }
-
-  // Clearly refused: refund the customer.
-  console.error("smm.africa rejected order", JSON.stringify(last.data).slice(0, 300));
-  await refund(o.userId, String(o.orderId), o.charge);
-  return NextResponse.json(
-    { error: "This service is temporarily unavailable. You were not charged." },
-    { status: 502 }
-  );
-}
-
 export async function POST(req: Request) {
   const jwt = req.headers.get("authorization")?.replace("Bearer ", "");
   if (!jwt) return NextResponse.json({ error: "Please log in first." }, { status: 401 });
@@ -111,25 +58,37 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Missing service, link or quantity." }, { status: 400 });
   }
 
-  // 1. Make sure the service is linked to a provider BEFORE charging anything.
+  // 1. Make sure the service is a live Digitex service BEFORE charging anything.
   const { data: svc } = await admin
     .from("services")
-    .select("id, provider_service_id")
+    .select("id, provider_id, provider_service_id, enabled")
     .eq("id", Number(serviceId))
     .maybeSingle();
-  if (!svc || !svc.provider_service_id) {
+  if (
+    !svc ||
+    !svc.enabled ||
+    !svc.provider_service_id ||
+    Number(svc.provider_id) !== DIGITEX_PROVIDER_ID
+  ) {
     return NextResponse.json({ error: "This service is not available." }, { status: 400 });
   }
 
   const { data: ps } = await admin
     .from("provider_services")
-    .select("external_id, provider")
+    .select("external_id")
     .eq("id", svc.provider_service_id)
     .maybeSingle();
   if (!ps?.external_id) {
     return NextResponse.json({ error: "This service is not available." }, { status: 400 });
   }
-  const provider: string = ps.provider ?? "fkm";
+
+  const apiKey = process.env.DIGITEX_API_KEY;
+  if (!apiKey) {
+    console.error("DIGITEX_API_KEY is not set");
+    return NextResponse.json({ error: "Could not place the order." }, { status: 500 });
+  }
+  const apiUrl =
+    process.env.DIGITEX_API_URL || "https://digitexsmartsolutions.com/api/v2";
 
   // 2. Charge the wallet and create the order.
   const { data: orderId, error } = await admin.rpc("place_order", {
@@ -155,30 +114,18 @@ export async function POST(req: Request) {
   const charge = Number(order?.charge ?? 0);
 
   // Remember which provider got this order (used by the status sync).
-  await admin.from("orders").update({ provider }).eq("id", orderId);
+  await admin.from("orders").update({ provider: "digitex" }).eq("id", orderId);
 
-  // 3a. smm.africa
-  if (provider === "smmafrica") {
-    return sendToSmmAfrica({
-      userId: user.id,
-      orderId: String(orderId),
-      charge,
-      externalId: String(ps.external_id),
-      link: String(link).trim(),
-      qty,
-    });
-  }
-
-  // 3b. FKM (unchanged)
+  // 3. Send the order to Digitex.
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 20000);
 
-    const res = await fetch(process.env.FKM_API_URL!, {
+    const res = await fetch(apiUrl, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
-        key: process.env.FKM_API_KEY!,
+        key: apiKey,
         action: "add",
         service: String(ps.external_id),
         link: String(link).trim(),
@@ -203,14 +150,16 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: true, orderId, charge });
     }
 
-    console.error("FKM rejected order", text.slice(0, 300));
+    // Clearly refused by Digitex: refund the customer.
+    console.error("Digitex rejected order", text.slice(0, 300));
     await refund(user.id, String(orderId), charge);
     return NextResponse.json(
       { error: "This service is temporarily unavailable. You were not charged." },
       { status: 502 }
     );
   } catch (e) {
-    console.error("FKM request problem", e);
+    // No answer: the order may exist at Digitex, so do not refund.
+    console.error("Digitex request problem", e);
     return NextResponse.json({
       ok: true,
       orderId,
@@ -218,4 +167,4 @@ export async function POST(req: Request) {
       note: "Order received and is being processed.",
     });
   }
-      }
+}
